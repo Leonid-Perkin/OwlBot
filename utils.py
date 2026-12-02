@@ -282,8 +282,62 @@ async def get_week_schedule(group: str, start_date: str):
 
     return dict(sorted(week_schedule.items()))
 
+HOROSCOPE_URL = "https://horo.mail.ru/prediction/{sign}/today/"
+MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+    "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+    "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+
+def _extract_horoscope_date(container):
+    """Берёт дату из хлебных крошек «Прогноз на 2 декабря»."""
+    breadcrumbs = container.select_one('[data-qa="Breadcrumbs"]')
+    text = breadcrumbs.get_text(" ", strip=True) if breadcrumbs else ""
+    match = re.search(r"Прогноз на (\d{1,2})\s+([А-Яа-яЁё]+)", text)
+    if match:
+        day = int(match.group(1))
+        month = MONTHS.get(match.group(2).lower())
+        if month:
+            now = datetime.now()
+            year = now.year
+            # Учитываем переход через Новый год, если страница открыта 31 декабря или 1 января.
+            if month == 1 and now.month == 12:
+                year += 1
+            elif month == 12 and now.month == 1:
+                year -= 1
+            return f"{day:02d}.{month:02d}.{year}"
+    return datetime.now().strftime("%d.%m.%Y")
+
+def _extract_horoscope_paragraphs(container):
+    """Собирает абзацы прогноза из контейнера страницы horo.mail.ru."""
+    paragraphs = []
+    seen = set()
+
+    # Текст прогноза размечен блоками data-qa="ArticleItem".
+    for item in container.select('[data-qa="ArticleItem"]'):
+        elements = item.find_all(["p", "li"])
+        if not elements:
+            elements = [item]
+        for element in elements:
+            text = element.get_text(" ", strip=True)
+            if text and text not in seen:
+                seen.add(text)
+                paragraphs.append(text)
+
+    if paragraphs:
+        return paragraphs
+
+    # Запасной вариант на случай изменения атрибутов вёрстки.
+    for element in container.find_all("p"):
+        text = element.get_text(" ", strip=True)
+        if len(text) >= 80 and text not in seen:
+            seen.add(text)
+            paragraphs.append(text)
+    return paragraphs
+
 def fetch_horoscope(sign):
-    url = f"https://astroscope.ru/horoskop/ejednevniy_goroskop/{sign}.html"
+    """Загружает ежедневный гороскоп с horo.mail.ru."""
+    url = HOROSCOPE_URL.format(sign=quote(sign))
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -301,32 +355,25 @@ def fetch_horoscope(sign):
         response.raise_for_status()
         response.encoding = response.apparent_encoding
         soup = BeautifulSoup(response.text, "html.parser")
-        title = soup.find(
-            lambda tag: tag.name in ["h2", "h3"]
-            and "Гороскоп" in tag.get_text()
-            and "на сегодня" in tag.get_text()
+
+        container = (
+            soup.select_one('[data-qa="PredictionContent"]')
+            or soup.select_one('main[data-qa="Main"]')
+            or soup.select_one("main")
         )
-        if not title:
+        if not container:
             return "❌ Не удалось найти гороскоп."
-        date = None
-        for element in title.find_all_next():
-            text = element.get_text(" ", strip=True)
-            if re.match(r"\d{1,2}\.\d{1,2}\.\d{4}", text):
-                date = text
-                break
-        paragraph = title.find_next("p")
-        if not paragraph:
-            return "❌ Не удалось найти текст гороскопа."
-        horoscope = paragraph.get_text(" ", strip=True)
-        if not horoscope:
+
+        title = container.select_one("h1") or soup.select_one("h1")
+        if title and "ороскоп" not in title.get_text(" ", strip=True):
+            return "❌ Не удалось найти гороскоп."
+
+        paragraphs = _extract_horoscope_paragraphs(container)
+        if not paragraphs:
             return "❌ Текст гороскопа пуст."
-        result = []
-        if date:
-            result.append(f"📅 **{date}**")
-        result.append(f"🔮 **Гороскоп на сегодня**")
-        result.append("")
-        result.append(horoscope)
-        return "\n".join(result)
+
+        date_text = _extract_horoscope_date(container)
+        return "\n\n".join([f"📅 **{date_text}**", *paragraphs])
     except requests.exceptions.RequestException as e:
         return f"❌ Ошибка при запросе: {e}"
     except Exception as e:
