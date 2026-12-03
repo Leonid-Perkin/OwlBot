@@ -1,6 +1,5 @@
 from telethon import events, Button
 import asyncio
-from telethon.tl.types import Channel, Chat
 from telethon.errors import QueryIdInvalidError
 from utils import mention_all_users, get_day_schedule, get_week_schedule, fetch_horoscope, is_user_admin, format_schedule
 from menu import get_main_menu, get_group_selection_menu, get_horoscope_menu, zodiac_signs
@@ -10,6 +9,29 @@ from datetime import datetime, timedelta
 
 submenu_messages = {}
 custom_schedule_waiting = {}
+RESET_SUMMARY_CALLBACK = b"reset_summary_context"
+
+
+async def _is_command_for_this_bot(event):
+    username = event.pattern_match.group(1)
+    if not username:
+        return True
+    bot = await event.client.get_me()
+    return bool(bot and bot.username and bot.username.casefold() == username.casefold())
+
+
+async def _is_group_chat(event):
+    if event.is_group is None:
+        try:
+            await event.get_chat()
+        except Exception:
+            return False
+    return event.is_group is True
+
+
+def _summary_reset_buttons(date):
+    data = RESET_SUMMARY_CALLBACK + b":" + date.encode("ascii")
+    return [[Button.inline("🔄 Начать с чистого листа", data)]]
 
 @events.register(events.NewMessage)
 async def count_message(event):
@@ -28,60 +50,84 @@ async def count_message(event):
     today = datetime.now().strftime("%Y-%m-%d")
     await record_message(event.chat_id, sender.id, user_name, today, text=event.text)
 
-@events.register(events.NewMessage(pattern=r'^/(stats|daystats|top)'))
+@events.register(events.NewMessage(incoming=True, pattern=r'^/(?:stats|daystats|top)(?:@([A-Za-z0-9_]+))?(?=\s|$)'))
 async def stats_command(event):
     chat_id = event.chat_id
+    if not chat_id or not await _is_command_for_this_bot(event):
+        return
     today = datetime.now().strftime("%Y-%m-%d")
     total_messages, active_users, top_users = await get_day_stats(chat_id, today)
     text = format_day_stats(total_messages, active_users, top_users, today)
     await event.reply(text, parse_mode='Markdown')
 
-@events.register(events.NewMessage(pattern=r'^/(summary|digest|tldr)'))
+@events.register(events.NewMessage(incoming=True, pattern=r'^/(?:summary|digest|tldr)(?:@([A-Za-z0-9_]+))?(?=\s|$)'))
 async def summary_command(event):
     chat_id = event.chat_id
+    if not chat_id or not await _is_command_for_this_bot(event):
+        return
     today = datetime.now().strftime("%Y-%m-%d")
     messages = await get_day_messages(chat_id, today)
     if not messages or len(messages) < 3:
         await event.reply("В чате за сегодня недостаточно сообщений для составления выжимки (нужно хотя бы 3 сообщения).")
         return
     wait_msg = await event.reply("⏳ Читаю сообщения и составляю выжимку за сегодня...")
+    buttons = _summary_reset_buttons(today)
     try:
         summary_text = await generate_summary(messages, today)
         try:
             await wait_msg.edit(
                 summary_text,
                 parse_mode='Markdown',
-                buttons=[[Button.inline("🔄 Начать с чистого листа", b"reset_summary_context")]]
+                buttons=buttons
             )
         except Exception:
             await wait_msg.edit(
                 summary_text,
                 parse_mode=None,
-                buttons=[[Button.inline("🔄 Начать с чистого листа", b"reset_summary_context")]]
+                buttons=buttons
             )
     except Exception as e:
         await wait_msg.edit(f"❌ Ошибка при формировании выжимки: {e}")
 
-@events.register(events.NewMessage(pattern=r'^/(resetsummary|clear_summary|clearsummary)'))
-async def reset_summary_command(event):
+async def _reset_summary(event, expected_date=None):
     chat_id = event.chat_id
-    today = datetime.now().strftime("%Y-%m-%d")
+    user_id = event.sender_id
+    if not chat_id or not user_id or user_id <= 0:
+        return False, "Не удалось определить чат или отправителя."
+
+    if not (event.is_private and chat_id == user_id):
+        if not await _is_group_chat(event):
+            return False, "Сброс доступен только в личном чате или группе."
+        if not await is_user_admin(chat_id, user_id, event.client):
+            return False, "Сбросить контекст группы могут только её администраторы."
+
+    today = datetime.now().date().isoformat()
+    if expected_date is not None and expected_date != today:
+        return False, "Кнопка устарела. Используйте /clear_summary для сброса за сегодня."
+
     await clear_chat_messages(chat_id, today)
-    await event.reply("🔄 Контекст переписки для выжимки сброшен! Теперь выжимка начнётся с чистого листа.")
+    return True, "🔄 Контекст выжимки за сегодня сброшен. Уже опубликованные выжимки останутся в чате."
 
-@events.register(events.NewMessage(pattern='/start'))
+
+@events.register(events.NewMessage(incoming=True, pattern=r'^/(?:resetsummary|clear_summary|clearsummary)(?:@([A-Za-z0-9_]+))?(?=\s|$)'))
+async def reset_summary_command(event):
+    if await _is_command_for_this_bot(event):
+        _, message = await _reset_summary(event)
+        await event.reply(message)
+
+
+@events.register(events.NewMessage(incoming=True, pattern=r'^/start(?:@([A-Za-z0-9_]+))?(?=\s|$)'))
 async def start_command(event):
-    await event.reply("Привет! Я бот для управления группой. Выбери действие:", buttons=get_main_menu())
+    if await _is_command_for_this_bot(event):
+        await event.reply("Привет! Я бот для управления группой. Выбери действие:", buttons=get_main_menu())
 
-@events.register(events.NewMessage(pattern=r'(?i).*@all.*'))
+@events.register(events.NewMessage(incoming=True, pattern=r'(?is)^.*(?<![\w@])@all(?!\w)'))
 async def mention_all_text(event):
-    chat = await event.get_chat()
-    if not isinstance(chat, (Channel, Chat)):
+    if not await _is_group_chat(event):
         await event.reply("Этот запрос работает только в группах.")
         return
-    sender = await event.get_sender()
     chat_id = event.chat_id
-    if not await is_user_admin(chat_id, sender.id, event.client):
+    if not await is_user_admin(chat_id, event.sender_id, event.client):
         await event.reply("Эта команда доступна только администраторам чата.")
         return
     bot = await event.client.get_me()
@@ -112,16 +158,25 @@ async def handle_custom_schedule_input(event):
 
 @events.register(events.CallbackQuery)
 async def handle_callback(event):
-    chat = await event.get_chat()
-    bot = await event.client.get_me()
-    bot_id = bot.id
     chat_id = event.chat_id
+    if not chat_id:
+        return
     user_id = event.sender_id
+    callback, _, date = event.data.partition(b":")
+    if callback == RESET_SUMMARY_CALLBACK:
+        success, message = await _reset_summary(event, date.decode("ascii", errors="replace"))
+        try:
+            await event.answer("Контекст сброшен." if success else message, alert=not success)
+        except QueryIdInvalidError:
+            pass
+        if success:
+            await event.reply(message)
+        return
 
     data = event.data.decode('utf-8')
 
     if event.data == b"mention_all":
-        if not isinstance(chat, (Channel, Chat)):
+        if not await _is_group_chat(event):
             try:
                 await event.answer("Эта команда работает только в группах.", alert=True)
             except QueryIdInvalidError:
@@ -133,7 +188,8 @@ async def handle_callback(event):
             except QueryIdInvalidError:
                 pass
             return
-        await mention_all_users(event.client, chat_id, bot_id, event)
+        bot = await event.client.get_me()
+        await mention_all_users(event.client, chat_id, bot.id, event)
 
     elif event.data == b"schedule_today":
         main_menu_msg_id = event.message_id
@@ -216,31 +272,23 @@ async def handle_callback(event):
             await event.reply("В чате за сегодня недостаточно сообщений для составления выжимки (нужно хотя бы 3 сообщения).")
             return
         wait_msg = await event.reply("⏳ Читаю сообщения и составляю выжимку за сегодня...")
+        buttons = _summary_reset_buttons(today)
         try:
             summary_text = await generate_summary(messages, today)
             try:
                 await wait_msg.edit(
                     summary_text,
                     parse_mode='Markdown',
-                    buttons=[[Button.inline("🔄 Начать с чистого листа", b"reset_summary_context")]]
+                    buttons=buttons
                 )
             except Exception:
                 await wait_msg.edit(
                     summary_text,
                     parse_mode=None,
-                    buttons=[[Button.inline("🔄 Начать с чистого листа", b"reset_summary_context")]]
+                    buttons=buttons
                 )
         except Exception as e:
             await wait_msg.edit(f"❌ Ошибка при формировании выжимки: {e}")
-
-    elif event.data == b"reset_summary_context":
-        today = datetime.now().strftime("%Y-%m-%d")
-        await clear_chat_messages(chat_id, today)
-        try:
-            await event.answer("Контекст выжимки сброшен! Новые сообщения начнут накапливаться с нуля.", alert=True)
-        except QueryIdInvalidError:
-            pass
-        await event.reply("🔄 Контекст переписки сброшен! Теперь выжимка начнётся с чистого листа.")
 
     elif data.startswith("horoscope_"):
         parts = data.split("_")

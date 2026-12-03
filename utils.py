@@ -1,5 +1,4 @@
 import asyncio
-from telethon.tl.types import ChannelParticipantsAdmins
 from urllib.parse import quote
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 import json
@@ -380,12 +379,10 @@ def fetch_horoscope(sign):
         return f"❌ Ошибка при обработке гороскопа: {e}"
 
 async def is_user_admin(chat_id, user_id, client):
+    if not chat_id or not user_id or user_id <= 0:
+        return False
     try:
-        admins = await client.get_participants(chat_id, filter=ChannelParticipantsAdmins)
-        return any(admin.id == user_id for admin in admins)
+        permissions = await client.get_permissions(chat_id, user_id)
+        return getattr(permissions, 'is_admin', False)
     except Exception:
-        try:
-            permissions = await client.get_permissions(chat_id, user_id)
-            return getattr(permissions, 'is_admin', False)
-        except Exception:
-            return False
+        return False
